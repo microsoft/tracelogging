@@ -1256,6 +1256,115 @@ impl EventBuilder {
         );
     }
 
+    /// Advanced: Adds a Struct field with the specified initial number of nested fields,
+    /// returning a bookmark that can be used for a subsequent call to
+    /// [`EventBuilder::set_struct_field_count`]. This can be used for cases where you do
+    /// not yet know the actual number of fields that will be in the struct.
+    ///
+    /// - `field_name` should be a short and distinct string that describes the field.
+    ///
+    /// - `initial_struct_field_count` specifies your initial guess for the number of
+    ///   subsequent fields that will be considered to be part of this struct field.
+    ///   This must be in the range 1 to 127. Empty structs (structs that contain no
+    ///   fields) are not permitted.
+    ///
+    /// - `field_tag` is a 28-bit integer that will be recorded in the field and can be
+    ///   used for any provider-defined purpose. Use 0 if you are not using field tags.
+    ///
+    /// - `field_count_bookmark` receives a bookmark that can later be used in a call to
+    ///   [`EventBuilder::set_struct_field_count`].
+    ///
+    /// Example:
+    ///
+    /// ```
+    /// // Assume some dynamic number of fields that can be enumerated but where we can't
+    /// // determine ahead of time how many fields there will be, i.e. where the
+    /// // collection of fields has `field_vals.is_empty()` and `field_vals.into_iter()`
+    /// // methods but does not have a `field_vals.len()` method.
+    /// let field_vals: &[i32] = &[1, 2, 3];
+    ///
+    /// use tracelogging_dynamic as tld;
+    /// let mut builder = tld::EventBuilder::new();
+    /// builder.reset("EventWithStruct", tld::Level::Verbose, 1, 0);
+    ///
+    /// // Structs with 0 fields are not allowed, so don't create a struct if field_vals is empty.
+    /// if !field_vals.is_empty() {
+    ///     let mut struct1_count = 0;
+    ///     let mut struct1_bookmark = 0;
+    ///
+    ///     // Add the struct, tentatively set to 1 sub-field.
+    ///     builder.add_struct_with_bookmark("struct1", 1, 0, &mut struct1_bookmark);
+    ///     for &val in field_vals {
+    ///         builder.add_i32("val", val, tld::OutType::Default, 0);
+    ///         struct1_count += 1;
+    ///     }
+    ///
+    ///     // Update the struct to set the actual number of sub-fields.
+    ///     builder.set_struct_field_count(struct1_bookmark, struct1_count);
+    /// }
+    /// ```
+    pub fn add_struct_with_bookmark(
+        &mut self,
+        field_name: &str,
+        initial_struct_field_count: u8,
+        field_tag: u32,
+        field_count_bookmark: &mut usize,
+    ) -> &mut Self {
+        let masked_field_count = initial_struct_field_count & OutType::TypeMask;
+        debug_assert_eq!(
+            masked_field_count, initial_struct_field_count,
+            "initial_struct_field_count must be less than 128"
+        );
+        assert!(
+            masked_field_count != 0,
+            "initial_struct_field_count must not be 0"
+        );
+        self.raw_add_meta(
+            field_name,
+            InType::Struct.as_int(),
+            masked_field_count,
+            field_tag,
+        );
+
+        *field_count_bookmark = if field_tag == 0 {
+            self.meta.len() - 1
+        } else {
+            self.meta.len() - 5
+        };
+        return self;
+    }
+
+    /// Advanced: Changes the number of sub-fields in a struct, using a bookmark
+    /// returned by [`EventBuilder::add_struct_with_bookmark`]. This can be used when you
+    /// do not know the number of fields for a struct when the struct begins, but you
+    /// determine the number of fields later.
+    ///
+    /// - `field_count_bookmark` is the value received from the call to
+    ///   [`EventBuilder::add_struct_with_bookmark`] for the struct that you are
+    ///   updating.
+    ///
+    /// - `updated_struct_field_count` is the new value to use for the struct's field
+    ///   count. This must be in the range 1 to 127. Empty structs (structs that contain
+    ///   no fields) are not permitted.
+    pub fn set_struct_field_count(
+        &mut self,
+        field_count_bookmark: usize,
+        updated_struct_field_count: u8,
+    ) -> &mut Self {
+        let masked_field_count = updated_struct_field_count & OutType::TypeMask;
+        debug_assert_eq!(
+            masked_field_count, updated_struct_field_count,
+            "updated_struct_field_count must be less than 128"
+        );
+        assert!(
+            masked_field_count != 0,
+            "updated_struct_field_count must not be 0"
+        );
+        self.meta[field_count_bookmark] =
+            (self.meta[field_count_bookmark] & 0x80) | masked_field_count;
+        return self;
+    }
+
     /// *Advanced scenarios:* Directly adds unchecked metadata to the event. Using this
     /// method may result in events that do not decode correctly.
     ///
@@ -1460,5 +1569,71 @@ impl EventBuilder {
 impl Default for EventBuilder {
     fn default() -> Self {
         return Self::new();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn struct_bookmarks_match_direct_add_struct_encoding() {
+        let mut expected = EventBuilder::new();
+        expected
+            .reset("bookmarks", Level::Informational, 1, 0)
+            .add_u8("before", 7, OutType::Default, 0)
+            .add_struct("outer_untagged", 2, 0)
+            .add_i32("a", 10, OutType::Default, 0)
+            .add_struct("inner_tagged", 3, 0xFE00000)
+            .add_u64("x", 1, OutType::Default, 0)
+            .add_u64("y", 2, OutType::Default, 0)
+            .add_u64("z", 3, OutType::Default, 0)
+            .add_struct("outer_max_tag", 127, 0x0FEDCBAF);
+        for i in 0..127u8 {
+            expected.add_u8("item", i, OutType::Default, 0);
+        }
+
+        let mut actual = EventBuilder::new();
+        let mut outer_bm = 0;
+        let mut inner_bm = 0;
+        let mut max_bm = 0;
+        actual
+            .reset("bookmarks", Level::Informational, 1, 0)
+            .add_u8("before", 7, OutType::Default, 0)
+            .add_struct_with_bookmark("outer_untagged", 1, 0, &mut outer_bm)
+            .add_i32("a", 10, OutType::Default, 0)
+            .add_struct_with_bookmark("inner_tagged", 1, 0xFE00000, &mut inner_bm)
+            .add_u64("x", 1, OutType::Default, 0)
+            .add_u64("y", 2, OutType::Default, 0)
+            .add_u64("z", 3, OutType::Default, 0)
+            .set_struct_field_count(inner_bm, 3)
+            .set_struct_field_count(outer_bm, 2)
+            .add_struct_with_bookmark("outer_max_tag", 1, 0x0FEDCBAF, &mut max_bm);
+        for i in 0..127u8 {
+            actual.add_u8("item", i, OutType::Default, 0);
+        }
+        actual.set_struct_field_count(max_bm, 127);
+
+        assert_eq!(actual.meta, expected.meta);
+        assert_eq!(actual.data, expected.data);
+    }
+
+    #[test]
+    #[should_panic(expected = "initial_struct_field_count must not be 0")]
+    fn bookmark_rejects_zero_initial_count() {
+        let mut eb = EventBuilder::new();
+        let mut bm = 0;
+        eb.reset("zero_init", Level::Verbose, 1, 0)
+            .add_struct_with_bookmark("s", 0, 0, &mut bm);
+    }
+
+    #[test]
+    #[should_panic(expected = "updated_struct_field_count must not be 0")]
+    fn bookmark_rejects_zero_updated_count() {
+        let mut eb = EventBuilder::new();
+        let mut bm = 0;
+        eb.reset("zero_update", Level::Verbose, 1, 0)
+            .add_struct_with_bookmark("s", 1, 0, &mut bm)
+            .set_struct_field_count(bm, 0);
     }
 }
