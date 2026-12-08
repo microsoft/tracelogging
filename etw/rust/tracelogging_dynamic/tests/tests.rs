@@ -172,6 +172,30 @@ fn builder() {
         .add_u8("nested2", 2, OutType::Default, 0)
         .write(&p, None, None);
 
+    let vals: &[i32] = &[1, 2, 3];
+    b.reset("bookmarks", Level::Verbose, 0x1, 0);
+    if !vals.is_empty() {
+        let mut struct1_count = 0;
+        let mut struct1_bookmark = 0;
+        b.add_struct_with_bookmark("struct1", 1, 0, &mut struct1_bookmark);
+        for &val in vals {
+            b.add_i32("val", val, OutType::Default, 0);
+            struct1_count += 1;
+        }
+        b.set_struct_field_count(struct1_bookmark, struct1_count);
+    }
+    if !vals.is_empty() {
+        let mut struct2_count = 0;
+        let mut struct2_bookmark = 0;
+        b.add_struct_with_bookmark("struct2", 1, 0xFE00000, &mut struct2_bookmark);
+        for &val in vals {
+            b.add_i32("val", val, OutType::Default, 0);
+            struct2_count += 1;
+        }
+        b.set_struct_field_count(struct2_bookmark, struct2_count);
+    }
+    b.write(&p, None, None);
+
     b.reset("cstrs-L4-kFF", Level::Informational, 0xff, 0)
         .add_u8("A", 65, OutType::String, 0)
         .add_cstr16("cstr16-", to_utf16("").as_slice(), OutType::Default, 0)
