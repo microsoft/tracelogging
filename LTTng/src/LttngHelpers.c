@@ -9,6 +9,8 @@
 #include <byteswap.h>
 #include <urcu/compiler.h>           // caa_unlikely
 #include <urcu/system.h>             // CMM_LOAD_SHARED
+#include <pthread.h>                 // pthread_key_create
+#include "LttngUtf.h"                // Utf16ToUtf8, Utf32ToUtf8, etc.
 
 #if lttngh_UST_VER >= 213
 
@@ -136,264 +138,6 @@ extern int tracepoint_unregister_lib(struct lttng_ust_tracepoint* const* tracepo
 #define lttngh_ust_ring_buffer_align_ctx lib_ring_buffer_align_ctx
 
 #endif // lttngh_UST_VER
-
-static unsigned Utf16ToUtf8Size(
-    char16_t const *pch16,
-    unsigned cch16)
-    lttng_ust_notrace;
-static unsigned Utf16ToUtf8Size(
-    char16_t const *pch16,
-    unsigned cch16)
-{
-    unsigned ich8 = 0;
-    unsigned ich16 = 0;
-
-    // Since we never get cch16 > 65535, we can safely skip testing for overflow of ich8.
-    assert(cch16 <= (0xFFFFFFFF / 3));
-
-    while (ich16 != cch16)
-    {
-        // Note that this algorithm accepts unmatched surrogate pairs.
-        // That's probably the right decision for logging - we want to preserve
-        // them so they can be noticed and fixed.
-        unsigned val16 = pch16[ich16];
-        ich16 += 1;
-        if (caa_likely(val16 < 0x80))
-        {
-            ich8 += 1;
-        }
-        else if (caa_likely(val16 < 0x800))
-        {
-            ich8 += 2;
-        }
-        else if (
-            0xd800 <= val16 && val16 < 0xdc00 &&
-            ich16 != cch16 &&
-            0xdc00 <= pch16[ich16] && pch16[ich16] < 0xe000)
-        {
-            // Valid surrogate pair.
-            ich16 += 1;
-            ich8 += 4;
-        }
-        else
-        {
-            ich8 += 3;
-        }
-    }
-    return ich8;
-}
-
-static unsigned Utf16ToUtf8(
-    char16_t const *pch16,
-    unsigned cch16,
-    unsigned char *pch8,
-    unsigned cch8)
-    lttng_ust_notrace;
-static unsigned Utf16ToUtf8(
-    char16_t const *pch16,
-    unsigned cch16,
-    unsigned char *pch8,
-    unsigned cch8)
-{
-    unsigned ich8 = 0;
-    unsigned ich16 = 0;
-
-    // Since we never get cch16 > 65535, we can safely skip testing for overflow of ich8.
-    assert(cch16 <= (0xFFFFFFFF / 3));
-
-    while (ich16 != cch16)
-    {
-        // Note that this algorithm accepts unmatched surrogate pairs.
-        // That's probably the right decision for logging - we want to preserve
-        // them so they can be noticed and fixed.
-        unsigned val16 = pch16[ich16];
-        ich16 += 1;
-        if (caa_likely(val16 < 0x80))
-        {
-            if (caa_unlikely(ich8 == cch8))
-                break;
-            pch8[ich8++] = (unsigned char)val16;
-        }
-        else if (caa_likely(val16 < 0x800))
-        {
-            if (caa_unlikely(ich8 + 1 >= cch8))
-                break;
-            pch8[ich8++] = (unsigned char)(((val16 >> 6)) | 0xc0);
-            pch8[ich8++] = (unsigned char)(((val16)&0x3f) | 0x80);
-        }
-        else if (
-            0xd800 <= val16 && val16 < 0xdc00 &&
-            ich16 != cch16 &&
-            0xdc00 <= pch16[ich16] && pch16[ich16] < 0xe000)
-        {
-            // Valid surrogate pair.
-            if (caa_unlikely(ich8 + 3 >= cch8))
-                break;
-            val16 = 0x010000u + (((val16 - 0xd800u) << 10) | (pch16[ich16] - 0xdc00u));
-            ich16 += 1;
-            pch8[ich8++] = (unsigned char)(((val16 >> 18)) | 0xf0);
-            pch8[ich8++] = (unsigned char)(((val16 >> 12) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val16 >> 6) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val16)&0x3f) | 0x80);
-        }
-        else
-        {
-            if (caa_unlikely(ich8 + 2 >= cch8))
-                break;
-            pch8[ich8++] = (unsigned char)(((val16 >> 12)) | 0xe0);
-            pch8[ich8++] = (unsigned char)(((val16 >> 6) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val16)&0x3f) | 0x80);
-        }
-    }
-
-    return ich8;
-}
-
-static unsigned Utf32ToUtf8Size(
-    char32_t const *pch32,
-    unsigned cch32)
-    lttng_ust_notrace;
-static unsigned Utf32ToUtf8Size(
-    char32_t const *pch32,
-    unsigned cch32)
-{
-    unsigned ich8 = 0;
-    unsigned ich32 = 0;
-
-    // Since we never get cch32 > 65535, we can safely skip testing for overflow of ich8.
-    assert(cch32 <= (0xFFFFFFFF / 7));
-
-    while (ich32 != cch32)
-    {
-        // Note that this algorithm accepts non-Unicode values (above 0x10FFFF).
-        // That's probably the right decision for logging - we want to preserve
-        // them so they can be noticed and fixed.
-        unsigned val32 = pch32[ich32];
-        ich32 += 1;
-        if (caa_likely(val32 < 0x80))
-        {
-            ich8 += 1;
-        }
-        else if (caa_likely(val32 < 0x800))
-        {
-            ich8 += 2;
-        }
-        else if (caa_likely(val32 < 0x10000))
-        {
-            ich8 += 3;
-        }
-        else if (caa_likely(val32 < 0x200000))
-        {
-            ich8 += 4;
-        }
-        else if (caa_likely(val32 < 0x4000000))
-        {
-            ich8 += 5;
-        }
-        else if (caa_likely(val32 < 0x80000000))
-        {
-            ich8 += 6;
-        }
-        else
-        {
-            ich8 += 7;
-        }
-    }
-    return ich8;
-}
-
-static unsigned Utf32ToUtf8(
-    char32_t const *pch32,
-    unsigned cch32,
-    unsigned char *pch8,
-    unsigned cch8)
-    lttng_ust_notrace;
-static unsigned Utf32ToUtf8(
-    char32_t const *pch32,
-    unsigned cch32,
-    unsigned char *pch8,
-    unsigned cch8)
-{
-    unsigned ich8 = 0;
-    unsigned ich32 = 0;
-
-    // Since we never get cch32 > 65535, we can safely skip testing for overflow of ich8.
-    assert(cch32 <= (0xFFFFFFFF / 7));
-
-    while (ich32 != cch32)
-    {
-        // Note that this algorithm accepts unmatched surrogate pairs.
-        // That's probably the right decision for logging - we want to preserve
-        // them so they can be noticed and fixed.
-        unsigned val32 = pch32[ich32];
-        ich32 += 1;
-        if (caa_likely(val32 < 0x80))
-        {
-            if (caa_unlikely(ich8 == cch8))
-                break;
-            pch8[ich8++] = (unsigned char)val32;
-        }
-        else if (caa_likely(val32 < 0x800))
-        {
-            if (caa_unlikely(ich8 + 1 >= cch8))
-                break;
-            pch8[ich8++] = (unsigned char)(((val32 >> 6)) | 0xc0);
-            pch8[ich8++] = (unsigned char)(((val32)&0x3f) | 0x80);
-        }
-        else if (caa_likely(val32 < 0x10000))
-        {
-            if (caa_unlikely(ich8 + 2 >= cch8))
-                break;
-            pch8[ich8++] = (unsigned char)(((val32 >> 12)) | 0xe0);
-            pch8[ich8++] = (unsigned char)(((val32 >> 6) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32)&0x3f) | 0x80);
-        }
-        else if (caa_likely(val32 < 0x200000))
-        {
-            if (caa_unlikely(ich8 + 3 >= cch8))
-                break;
-            pch8[ich8++] = (unsigned char)(((val32 >> 18)) | 0xf0);
-            pch8[ich8++] = (unsigned char)(((val32 >> 12) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 6) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32)&0x3f) | 0x80);
-        }
-        else if (caa_likely(val32 < 0x4000000))
-        {
-            if (caa_unlikely(ich8 + 4 >= cch8))
-                break;
-            pch8[ich8++] = (unsigned char)(((val32 >> 24)) | 0xf8);
-            pch8[ich8++] = (unsigned char)(((val32 >> 18) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 12) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 6) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32)&0x3f) | 0x80);
-        }
-        else if (caa_likely(val32 < 0x80000000))
-        {
-            if (caa_unlikely(ich8 + 5 >= cch8))
-                break;
-            pch8[ich8++] = (unsigned char)(((val32 >> 30)) | 0xfc);
-            pch8[ich8++] = (unsigned char)(((val32 >> 24) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 18) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 12) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 6) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32)&0x3f) | 0x80);
-        }
-        else
-        {
-            if (caa_unlikely(ich8 + 6 >= cch8))
-                break;
-            pch8[ich8++] = (unsigned char)0xfe;
-            pch8[ich8++] = (unsigned char)(((val32 >> 30) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 24) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 18) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 12) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32 >> 6) & 0x3f) | 0x80);
-            pch8[ich8++] = (unsigned char)(((val32)&0x3f) | 0x80);
-        }
-    }
-
-    return ich8;
-}
 
 static void ProviderError(
     lttngh_ust_probe_desc *pProbeDesc,
@@ -976,7 +720,155 @@ struct lttngh_EventProbeContext
     unsigned cbData;
     unsigned char* pbTranscodeScratch;
     unsigned cbTranscodeScratch;
+    unsigned bTranscodeScratchTls;
+    unsigned bTranscodeScratchHeap;
+    unsigned bTranscodeEncoded;
 };
+
+// Per-thread scratch reuse: keep the buffer between events instead of
+// allocating (and freeing) for every event with a long UTF-16/UTF-32 field.
+// Retention is capped so a rare huge event cannot pin a large buffer in every
+// thread that ever logs a long string.
+#define lttngh_TRANSCODE_SCRATCH_TLS_MAX (64u * 1024u)
+
+struct lttngh_TranscodeScratchTls
+{
+    unsigned char* pbScratch;
+    unsigned cbScratch;
+    unsigned bInUse; // Set while an event probe is using the buffer.
+};
+
+static __thread struct lttngh_TranscodeScratchTls tlsTranscodeScratch;
+static pthread_key_t transcodeScratchKey;
+static int transcodeScratchKeyValid;
+
+static void EventProbeScratchTlsDestroy(void* pScratch)
+{
+    if (pScratch == tlsTranscodeScratch.pbScratch)
+    {
+        tlsTranscodeScratch.pbScratch = NULL;
+        tlsTranscodeScratch.cbScratch = 0;
+        tlsTranscodeScratch.bInUse = 0;
+    }
+
+    free(pScratch);
+}
+
+// Create the key at load time so the event-probe path never calls
+// pthread_once (which is not safe from a signal handler). If this fails,
+// long strings simply use a one-event heap buffer.
+static void EventProbeScratchTlsInit(void) __attribute__((constructor));
+static void EventProbeScratchTlsInit(void)
+{
+    transcodeScratchKeyValid =
+        pthread_key_create(&transcodeScratchKey, EventProbeScratchTlsDestroy) == 0;
+}
+
+static int EventProbeScratchTlsReserve(unsigned cbWanted)
+{
+    unsigned cbNew = tlsTranscodeScratch.cbScratch;
+
+    if (cbNew < 512)
+    {
+        cbNew = 512;
+    }
+
+    while (cbNew < cbWanted)
+    {
+        unsigned const cbGrown = cbNew + (cbNew / 2);
+        if (caa_unlikely(cbGrown <= cbNew))
+        {
+            cbNew = cbWanted;
+            break;
+        }
+
+        cbNew = cbGrown;
+    }
+
+    unsigned char* const pbNew = (unsigned char*)malloc(cbNew);
+    if (caa_unlikely(pbNew == NULL))
+    {
+        return ENOMEM;
+    }
+
+    // Register the new buffer before freeing the old one so the key
+    // destructor never sees a dangling pointer.
+    if (caa_unlikely(pthread_setspecific(transcodeScratchKey, pbNew) != 0))
+    {
+        free(pbNew);
+        return ENOMEM;
+    }
+
+    free(tlsTranscodeScratch.pbScratch);
+    tlsTranscodeScratch.pbScratch = pbNew;
+    tlsTranscodeScratch.cbScratch = cbNew;
+    return 0;
+}
+
+static int EventProbeScratchAcquire(
+    struct lttngh_EventProbeContext* pContext,
+    unsigned cbWanted)
+{
+    if (pContext->cbTranscodeScratch >= cbWanted)
+    {
+        return 0;
+    }
+
+    if (cbWanted <= lttngh_TRANSCODE_SCRATCH_TLS_MAX && !tlsTranscodeScratch.bInUse)
+    {
+        if (transcodeScratchKeyValid)
+        {
+            if (tlsTranscodeScratch.cbScratch < cbWanted &&
+                EventProbeScratchTlsReserve(cbWanted) != 0)
+            {
+                // Fall back to a one-event heap buffer.
+            }
+            else
+            {
+                tlsTranscodeScratch.bInUse = 1;
+                pContext->pbTranscodeScratch = tlsTranscodeScratch.pbScratch;
+                pContext->cbTranscodeScratch = tlsTranscodeScratch.cbScratch;
+                pContext->bTranscodeScratchTls = 1;
+                return 0;
+            }
+        }
+    }
+
+    // Nested event probe (e.g. from a signal handler), an oversized event, or
+    // no TLS key: use a private heap buffer for this event.
+    {
+        unsigned char* const pbHeap = (unsigned char*)malloc(cbWanted);
+        if (caa_unlikely(pbHeap == NULL))
+        {
+            return ENOMEM;
+        }
+
+        pContext->pbTranscodeScratch = pbHeap;
+        pContext->cbTranscodeScratch = cbWanted;
+        pContext->bTranscodeScratchHeap = 1;
+    }
+
+    return 0;
+}
+
+static void EventProbeScratchRelease(
+    struct lttngh_EventProbeContext* pContext)
+{
+    if (pContext->bTranscodeScratchTls)
+    {
+        assert(tlsTranscodeScratch.bInUse);
+        tlsTranscodeScratch.bInUse = 0;
+    }
+    else if (pContext->bTranscodeScratchHeap)
+    {
+        free(pContext->pbTranscodeScratch);
+    }
+
+    pContext->pbTranscodeScratch = NULL;
+    pContext->cbTranscodeScratch = 0;
+    pContext->bTranscodeScratchTls = 0;
+    pContext->bTranscodeScratchHeap = 0;
+}
 
 static int EventProbeComputeSizes(
     struct lttngh_EventProbeContext* pContext,
@@ -1053,9 +945,10 @@ static int EventProbeComputeSizes(
             pDataDesc[i].Length = (uint16_t)cbUtf8; // Does not count NUL.
 
             cbUtf8 += 1; // Include room for 8-bit NUL.
+            cbTranscodeWanted += cbUtf8; // One slot per field, reused by all recorders.
             if (caa_unlikely(cbTranscodeWanted < cbUtf8))
             {
-                cbTranscodeWanted = cbUtf8;
+                return EOVERFLOW;
             }
 
             pContext->cbData += cbUtf8;
@@ -1115,9 +1008,10 @@ static int EventProbeComputeSizes(
             pDataDesc[i].Length = (uint16_t)cbUtf8;
 
             cbUtf8 += 2; // Include room for 16-bit length.
+            cbTranscodeWanted += cbUtf8; // One slot per field, reused by all recorders.
             if (caa_unlikely(cbTranscodeWanted < cbUtf8))
             {
-                cbTranscodeWanted = cbUtf8;
+                return EOVERFLOW;
             }
 
             pContext->cbData += cbUtf8;
@@ -1154,96 +1048,146 @@ static int EventProbeComputeSizes(
         }
     }
 
-    // If our scratch buffer is too small, try to heap allocate.
+    // If our scratch buffer is too small, grow or acquire a reusable one.
     if (caa_unlikely(pContext->cbTranscodeScratch < cbTranscodeWanted))
     {
-        unsigned char* pbTranscodeWanted = (unsigned char*)malloc(cbTranscodeWanted);
-        if (caa_unlikely(pbTranscodeWanted == NULL))
+        int const scratchErr = EventProbeScratchAcquire(pContext, cbTranscodeWanted);
+        if (caa_unlikely(scratchErr != 0))
         {
-            return ENOMEM;
+            return scratchErr;
         }
-
-        pContext->cbTranscodeScratch = cbTranscodeWanted;
-        pContext->pbTranscodeScratch = pbTranscodeWanted;
     }
 
     return 0;
 }
 
-static uint16_t EventProbeTranscodeString(
+static void EventProbeEncodeString(
     struct lttngh_EventProbeContext* pContext,
-    struct lttngh_DataDesc const* pDataDesc)
+    struct lttngh_DataDesc const* pDataDesc,
+    unsigned char* pbUtf8,
+    unsigned cbOffset)
     lttng_ust_notrace;
-static uint16_t EventProbeTranscodeString(
+static void EventProbeEncodeString(
     struct lttngh_EventProbeContext* pContext,
-    struct lttngh_DataDesc const* pDataDesc)
+    struct lttngh_DataDesc const* pDataDesc,
+    unsigned char* pbUtf8,
+    unsigned cbOffset)
 {
-    assert(pDataDesc->Length <= pContext->cbTranscodeScratch - 1);
+    assert((unsigned)pDataDesc->Length + cbOffset < pContext->cbTranscodeScratch);
+    (void)pContext;
+    (void)cbOffset;
 
-    uint16_t cbUtf8Written;
+    unsigned cbUtf8Written;
     if (pDataDesc->Type == lttngh_DataType_StringUtf16Transcoded)
     {
-        cbUtf8Written = (uint16_t)Utf16ToUtf8(
+        cbUtf8Written = Utf16ToUtf8(
             (char16_t const*)pDataDesc->Data, (unsigned)(pDataDesc->Size / sizeof(char16_t)),
-            pContext->pbTranscodeScratch, pDataDesc->Length);
+            pbUtf8, pDataDesc->Length);
     }
     else
     {
-        cbUtf8Written = (uint16_t)Utf32ToUtf8(
+        cbUtf8Written = Utf32ToUtf8(
             (char32_t const*)pDataDesc->Data, (unsigned)(pDataDesc->Size / sizeof(char32_t)),
-            pContext->pbTranscodeScratch, pDataDesc->Length);
+            pbUtf8, pDataDesc->Length);
     }
 
-    pContext->pbTranscodeScratch[cbUtf8Written] = 0;
-    size_t iNul = strlen((char*)pContext->pbTranscodeScratch);
+    assert(cbUtf8Written <= pDataDesc->Length);
+    pbUtf8[cbUtf8Written] = 0;
+    size_t const iNul = strlen((char*)pbUtf8);
     if (caa_unlikely(iNul != pDataDesc->Length))
     {
-        // The data was changed on another thread or was truncated at a multi-byte char, so append #s.
+        // The data was changed on another thread, contained an embedded NUL,
+        // or was truncated at a multi-byte char: pad the reserved slot with #s.
         assert(iNul <= cbUtf8Written);
-        assert(cbUtf8Written < pDataDesc->Length);
-        memset(pContext->pbTranscodeScratch + iNul,
-            '#', pDataDesc->Length - iNul);
-        pContext->pbTranscodeScratch[pDataDesc->Length] = 0;
+        memset(pbUtf8 + iNul, '#', pDataDesc->Length - iNul);
+        pbUtf8[pDataDesc->Length] = 0;
     }
-
-    return cbUtf8Written;
 }
 
-static uint16_t EventProbeTranscodeSequence(
+static void EventProbeEncodeSequence(
     struct lttngh_EventProbeContext* pContext,
-    struct lttngh_DataDesc const* pDataDesc)
+    struct lttngh_DataDesc const* pDataDesc,
+    unsigned char* pbUtf8,
+    unsigned cbOffset)
     lttng_ust_notrace;
-static uint16_t EventProbeTranscodeSequence(
+static void EventProbeEncodeSequence(
     struct lttngh_EventProbeContext* pContext,
-    struct lttngh_DataDesc const* pDataDesc)
+    struct lttngh_DataDesc const* pDataDesc,
+    unsigned char* pbUtf8,
+    unsigned cbOffset)
 {
-    assert(pDataDesc->Length <= pContext->cbTranscodeScratch - sizeof(uint16_t));
+    assert((unsigned)pDataDesc->Length + sizeof(uint16_t) + cbOffset <= pContext->cbTranscodeScratch);
+    (void)pContext;
+    (void)cbOffset;
 
-    uint16_t cbUtf8Written;
+    unsigned cbUtf8Written;
     if (pDataDesc->Type == lttngh_DataType_SequenceUtf16Transcoded)
     {
-        cbUtf8Written = (uint16_t)Utf16ToUtf8(
+        cbUtf8Written = Utf16ToUtf8(
             (char16_t const*)pDataDesc->Data, (unsigned)(pDataDesc->Size / sizeof(char16_t)),
-            pContext->pbTranscodeScratch + sizeof(uint16_t), pDataDesc->Length);
+            pbUtf8 + sizeof(uint16_t), pDataDesc->Length);
     }
     else
     {
-        cbUtf8Written = (uint16_t)Utf32ToUtf8(
+        cbUtf8Written = Utf32ToUtf8(
             (char32_t const*)pDataDesc->Data, (unsigned)(pDataDesc->Size / sizeof(char32_t)),
-            pContext->pbTranscodeScratch + sizeof(uint16_t), pDataDesc->Length);
+            pbUtf8 + sizeof(uint16_t), pDataDesc->Length);
     }
 
     if (caa_unlikely(cbUtf8Written != pDataDesc->Length))
     {
         // The data was changed on another thread or was truncated at a multi-byte char, so append #s.
         assert(cbUtf8Written < pDataDesc->Length);
-        memset(pContext->pbTranscodeScratch + sizeof(uint16_t) + cbUtf8Written,
-            '#', pDataDesc->Length - (unsigned)cbUtf8Written);
+        memset(pbUtf8 + sizeof(uint16_t) + cbUtf8Written,
+            '#', pDataDesc->Length - cbUtf8Written);
         cbUtf8Written = pDataDesc->Length;
     }
 
-    memcpy(pContext->pbTranscodeScratch, &cbUtf8Written, sizeof(uint16_t)); // Fill in length.
-    return cbUtf8Written;
+    uint16_t const cbLength = (uint16_t)cbUtf8Written;
+    memcpy(pbUtf8, &cbLength, sizeof(uint16_t)); // Fill in length.
+}
+
+// Encode each transcoded field once into its own slot in the scratch buffer.
+// All recorders for this event can then write the same encoded bytes, instead
+// of transcoding the same source string once per recorder.
+static void EventProbeEncodeTranscodes(
+    struct lttngh_EventProbeContext* pContext,
+    struct lttngh_DataDesc const* pDataDesc,
+    unsigned cDataDesc)
+    lttng_ust_notrace;
+static void EventProbeEncodeTranscodes(
+    struct lttngh_EventProbeContext* pContext,
+    struct lttngh_DataDesc const* pDataDesc,
+    unsigned cDataDesc)
+{
+    unsigned cbOffset = 0;
+    unsigned i;
+
+    for (i = 0; i != cDataDesc; i += 1)
+    {
+        switch (pDataDesc[i].Type)
+        {
+        case lttngh_DataType_StringUtf16Transcoded:
+        case lttngh_DataType_StringUtf32Transcoded:
+            EventProbeEncodeString(pContext, &pDataDesc[i],
+                pContext->pbTranscodeScratch + cbOffset, cbOffset);
+            cbOffset += (unsigned)pDataDesc[i].Length + 1u;
+            break;
+
+        case lttngh_DataType_SequenceUtf16Transcoded:
+        case lttngh_DataType_SequenceUtf32Transcoded:
+            EventProbeEncodeSequence(pContext, &pDataDesc[i],
+                pContext->pbTranscodeScratch + cbOffset, cbOffset);
+            cbOffset += (unsigned)pDataDesc[i].Length + (unsigned)sizeof(uint16_t);
+            break;
+
+        default:
+            break;
+        }
+    }
+
+    assert(cbOffset <= pContext->cbTranscodeScratch);
+    pContext->bTranscodeEncoded = 1;
 }
 
 int lttngh_EventProbe(
@@ -1325,10 +1269,15 @@ int lttngh_EventProbe(
                 }
                 else
                 {
+                    if (caa_unlikely(!context.bTranscodeEncoded))
+                    {
+                        EventProbeEncodeTranscodes(&context, pDataDesc, cDataDesc);
+                    }
+
+                    unsigned cbTranscodeOffset = 0;
                     unsigned i;
                     for (i = 0; i != cDataDesc; i += 1)
                     {
-                        uint16_t cbUtf8Written;
                         switch (pDataDesc[i].Type)
                         {
                         case lttngh_DataType_String8:
@@ -1337,14 +1286,18 @@ int lttngh_EventProbe(
 
                         case lttngh_DataType_StringUtf16Transcoded:
                         case lttngh_DataType_StringUtf32Transcoded:
-                            cbUtf8Written = EventProbeTranscodeString(&context, &pDataDesc[i]);
-                            pChannel->ops->event_write(&bufferContext, context.pbTranscodeScratch, cbUtf8Written + 1u, pDataDesc[i].Alignment);
+                            pChannel->ops->event_write(&bufferContext,
+                                context.pbTranscodeScratch + cbTranscodeOffset,
+                                (unsigned)pDataDesc[i].Length + 1u, pDataDesc[i].Alignment);
+                            cbTranscodeOffset += (unsigned)pDataDesc[i].Length + 1u;
                             break;
 
                         case lttngh_DataType_SequenceUtf16Transcoded:
                         case lttngh_DataType_SequenceUtf32Transcoded:
-                            cbUtf8Written = EventProbeTranscodeSequence(&context, &pDataDesc[i]);
-                            pChannel->ops->event_write(&bufferContext, context.pbTranscodeScratch, sizeof(uint16_t) + cbUtf8Written, pDataDesc[i].Alignment);
+                            pChannel->ops->event_write(&bufferContext,
+                                context.pbTranscodeScratch + cbTranscodeOffset,
+                                (unsigned)pDataDesc[i].Length + sizeof(uint16_t), pDataDesc[i].Alignment);
+                            cbTranscodeOffset += (unsigned)pDataDesc[i].Length + (unsigned)sizeof(uint16_t);
                             break;
 
                         default:
@@ -1414,10 +1367,15 @@ int lttngh_EventProbe(
                 }
                 else
                 {
+                    if (caa_unlikely(!context.bTranscodeEncoded))
+                    {
+                        EventProbeEncodeTranscodes(&context, pDataDesc, cDataDesc);
+                    }
+
+                    unsigned cbTranscodeOffset = 0;
                     unsigned i;
                     for (i = 0; i != cDataDesc; i += 1)
                     {
-                        uint16_t cbUtf8Written;
 #if lttngh_UST_RING_BUFFER_NATURAL_ALIGN
                         lttngh_ust_ring_buffer_align_ctx(&bufferContext, pDataDesc[i].Alignment);
 #endif // lttngh_UST_RING_BUFFER_NATURAL_ALIGN
@@ -1436,14 +1394,18 @@ int lttngh_EventProbe(
 
                         case lttngh_DataType_StringUtf16Transcoded:
                         case lttngh_DataType_StringUtf32Transcoded:
-                            cbUtf8Written = EventProbeTranscodeString(&context, &pDataDesc[i]);
-                            pChannel->ops->event_write(&bufferContext, context.pbTranscodeScratch, cbUtf8Written + 1u);
+                            pChannel->ops->event_write(&bufferContext,
+                                context.pbTranscodeScratch + cbTranscodeOffset,
+                                (unsigned)pDataDesc[i].Length + 1u);
+                            cbTranscodeOffset += (unsigned)pDataDesc[i].Length + 1u;
                             break;
 
                         case lttngh_DataType_SequenceUtf16Transcoded:
                         case lttngh_DataType_SequenceUtf32Transcoded:
-                            cbUtf8Written = EventProbeTranscodeSequence(&context, &pDataDesc[i]);
-                            pChannel->ops->event_write(&bufferContext, context.pbTranscodeScratch, sizeof(uint16_t) + cbUtf8Written);
+                            pChannel->ops->event_write(&bufferContext,
+                                context.pbTranscodeScratch + cbTranscodeOffset,
+                                (unsigned)pDataDesc[i].Length + sizeof(uint16_t));
+                            cbTranscodeOffset += (unsigned)pDataDesc[i].Length + (unsigned)sizeof(uint16_t);
                             break;
 
                         default:
@@ -1463,10 +1425,7 @@ Done:
 
     lttng_ust_urcu_read_unlock();
 
-    if (caa_unlikely(context.pbTranscodeScratch != transcodeScratchOnStack))
-    {
-        free(context.pbTranscodeScratch);
-    }
+    EventProbeScratchRelease(&context);
 
     return err;
 }
