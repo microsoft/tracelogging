@@ -784,6 +784,8 @@ static void EventProbeScratchTlsFini(void)
 }
 
 static int EventProbeScratchTlsReserve(unsigned cbWanted)
+    lttng_ust_notrace;
+static int EventProbeScratchTlsReserve(unsigned cbWanted)
 {
     unsigned cbNew = tlsTranscodeScratch.cbScratch;
 
@@ -824,6 +826,10 @@ static int EventProbeScratchTlsReserve(unsigned cbWanted)
     return 0;
 }
 
+static int EventProbeScratchAcquire(
+    struct lttngh_EventProbeContext* pContext,
+    unsigned cbWanted)
+    lttng_ust_notrace;
 static int EventProbeScratchAcquire(
     struct lttngh_EventProbeContext* pContext,
     unsigned cbWanted)
@@ -876,6 +882,9 @@ static int EventProbeScratchAcquire(
     return 0;
 }
 
+static void EventProbeScratchRelease(
+    struct lttngh_EventProbeContext* pContext)
+    lttng_ust_notrace;
 static void EventProbeScratchRelease(
     struct lttngh_EventProbeContext* pContext)
 {
