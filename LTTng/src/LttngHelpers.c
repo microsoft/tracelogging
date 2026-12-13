@@ -764,6 +764,25 @@ static void EventProbeScratchTlsInit(void)
         pthread_key_create(&transcodeScratchKey, EventProbeScratchTlsDestroy) == 0;
 }
 
+// Delete the key at unload/exit. Deleting it prevents thread-exit destructors
+// from calling into this module after it has been unloaded, and avoids leaking
+// a key on repeated load/unload. Buffers retained by other threads cannot be
+// reached from here; deleting the key discards their values instead.
+static void EventProbeScratchTlsFini(void) __attribute__((destructor));
+static void EventProbeScratchTlsFini(void)
+{
+    if (transcodeScratchKeyValid)
+    {
+        transcodeScratchKeyValid = 0;
+        (void)pthread_key_delete(transcodeScratchKey);
+    }
+
+    free(tlsTranscodeScratch.pbScratch);
+    tlsTranscodeScratch.pbScratch = NULL;
+    tlsTranscodeScratch.cbScratch = 0;
+    tlsTranscodeScratch.bInUse = 0;
+}
+
 static int EventProbeScratchTlsReserve(unsigned cbWanted)
 {
     unsigned cbNew = tlsTranscodeScratch.cbScratch;
@@ -818,14 +837,20 @@ static int EventProbeScratchAcquire(
     {
         if (transcodeScratchKeyValid)
         {
+            // Claim the buffer before resizing it: a nested probe (e.g. from a
+            // signal handler) must not observe the old pointer while the old
+            // buffer is being freed and the new one is not published yet.
+            tlsTranscodeScratch.bInUse = 1;
+
             if (tlsTranscodeScratch.cbScratch < cbWanted &&
                 EventProbeScratchTlsReserve(cbWanted) != 0)
             {
-                // Fall back to a one-event heap buffer.
+                // Reservation failed. Drop the claim and fall back to a
+                // one-event heap buffer.
+                tlsTranscodeScratch.bInUse = 0;
             }
             else
             {
-                tlsTranscodeScratch.bInUse = 1;
                 pContext->pbTranscodeScratch = tlsTranscodeScratch.pbScratch;
                 pContext->cbTranscodeScratch = tlsTranscodeScratch.cbScratch;
                 pContext->bTranscodeScratchTls = 1;
@@ -1046,6 +1071,13 @@ static int EventProbeComputeSizes(
             break;
         }
         }
+    }
+
+    // No transcoded fields: mark the empty encoding as done so the first
+    // successful recorder does not rescan every descriptor.
+    if (cbTranscodeWanted == 0)
+    {
+        pContext->bTranscodeEncoded = 1;
     }
 
     // If our scratch buffer is too small, grow or acquire a reusable one.

@@ -27,6 +27,10 @@
 #include <windows.h>
 #endif
 
+// Must match lttngh_TRANSCODE_SCRATCH_TLS_MAX in LttngHelpers.c: the production
+// probe does not retain buffers larger than this between events.
+#define ScratchReuseMax (64u * 1024u)
+
 enum
 {
     TypeStringUtf16 = 0,
@@ -310,6 +314,7 @@ static void RunEncodeOnce(
     unsigned cbArena;
     unsigned char stackScratch[256];
     unsigned char* pbScratch = stackScratch;
+    unsigned char* pbPerEvent = NULL;
     int const reuse = ppbReuse != NULL;
     unsigned l;
 
@@ -317,7 +322,9 @@ static void RunEncodeOnce(
 
     if (cbArena > sizeof(stackScratch))
     {
-        if (reuse)
+        // Retention is capped exactly like the production probe: larger arenas
+        // are allocated and freed for every event.
+        if (reuse && cbArena <= ScratchReuseMax)
         {
             if (*pcbReuse < cbArena)
             {
@@ -335,11 +342,13 @@ static void RunEncodeOnce(
         }
         else
         {
-            pbScratch = (unsigned char*)malloc(cbArena);
-            if (pbScratch == NULL)
+            pbPerEvent = (unsigned char*)malloc(cbArena);
+            if (pbPerEvent == NULL)
             {
                 abort();
             }
+
+            pbScratch = pbPerEvent;
         }
     }
 
@@ -376,10 +385,7 @@ static void RunEncodeOnce(
         }
     }
 
-    if (!reuse && pbScratch != stackScratch)
-    {
-        free(pbScratch);
-    }
+    free(pbPerEvent);
 }
 
 static uint64_t Checksum(unsigned char const* pb, size_t cb)
